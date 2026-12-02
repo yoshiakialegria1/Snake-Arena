@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Snake Arena</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;800&display=swap" rel="stylesheet">
+<style>
+/*
+  VOICE: playful arcade, neon snakes glowing in a dark pit
+  IDEA: an arena floor seen from above, lit by glowing food
+  PICTURE: the live game canvas fills the whole screen
+  COLOUR and TYPE: deep navy floor, candy-neon snakes, green accent; Baloo 2
+  LAYOUT: full-screen canvas, overlays for menu and game over
+*/
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #070b16; color: #fff;
+  font-family: "Baloo 2", system-ui, sans-serif; }
+canvas { display: block; touch-action: none; }
+
+.overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 16px; padding: 20px; background: rgba(4, 7, 15, 0.62);
+  backdrop-filter: blur(3px); text-align: center; }
+.hidden { display: none; }
+h1 { font-size: clamp(40px, 9vw, 72px); font-weight: 800; line-height: 1; letter-spacing: 1px; }
+h1 span { color: #4ade80; }
+input { padding: 12px 16px; font: inherit; font-size: 18px; border-radius: 12px; border: 2px solid #2a3550;
+  background: #0f1629; color: #fff; width: min(280px, 80vw); text-align: center; }
+input:focus { outline: 3px solid #4ade80; border-color: transparent; }
+button { padding: 10px 40px; font: inherit; font-size: 22px; font-weight: 800; border: none; border-radius: 12px;
+  background: #22c55e; color: #052e14; cursor: pointer; min-height: 48px; }
+button:hover, button:focus-visible { background: #4ade80; outline: 3px solid #fff; }
+.hint { opacity: 0.75; font-size: 15px; line-height: 1.6; max-width: 420px; }
+#finalScore { font-size: 22px; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="menu" class="overlay">
+  <h1>Snake <span>Arena</span></h1>
+  <input id="nameInput" maxlength="14" placeholder="Your name" autocomplete="off">
+  <button id="playBtn">Play</button>
+  <p class="hint">
+    <b>Steer:</b> move the mouse (or drag a finger)<br>
+    <b>Boost:</b> hold the mouse button or Space (or put down a second finger)<br>
+    Eat glowing food to grow. If your head touches another snake, you're out!
+  </p>
+</div>
+
+<div id="gameOver" class="overlay hidden">
+  <h1>Game Over</h1>
+  <p id="finalScore"></p>
+  <button id="againBtn">Play again</button>
+</div>
+
+<script>
+{
+// =====================================================================
+// STEP 1: SETTINGS
+// Every number that controls how the game feels lives here.
+// Change one, refresh the page, and see what happens.
+// =====================================================================
+const CONFIG = {
+  WORLD_RADIUS: 2200,      // the arena is a circle this big (in pixels)
+  FOOD_COUNT: 700,         // how much food is always on the map
+  BOT_COUNT: 14,           // how many computer snakes
+  START_LENGTH: 18,        // segments a new snake starts with
+  SEGMENT_SPACING: 7,      // distance between body circles
+  BASE_SPEED: 2.8,         // pixels moved per frame (normal)
+  BOOST_SPEED: 5.6,        // pixels moved per frame (boosting)
+  TURN_SPEED: 0.075,       // how fast a snake can turn (radians per frame)
+  BOOST_COST: 0.06,        // length lost per frame while boosting
+  MIN_BOOST_LENGTH: 12,    // can't boost below this length
+  BOT_RESPAWN_DELAY: 120,  // frames before a dead bot is replaced (~2 seconds)
+  MAX_FOOD: 3000,          // safety cap so the map never gets too crowded
+};
+
+const SNAKE_COLORS = ['#4ade80', '#60a5fa', '#f472b6', '#facc15', '#fb923c',
+                      '#a78bfa', '#2dd4bf', '#f87171', '#e879f9', '#38bdf8'];
+const BOT_NAMES = ['Slinky', 'Noodle', 'Viper', 'Zigzag', 'Mamba', 'Pretzel', 'Sir Hiss',
+                   'Wiggles', 'Cobra', 'Spaghetti', 'Rattler', 'Fang', 'Boa', 'Squiggle',
+                   'Python', 'Ribbon', 'Slytherin', 'Doodle', 'Kaa', 'Twister'];
+
+// =====================================================================
+// STEP 2: THE CANVAS
+// A <canvas> is a blank picture we draw on 60 times per second.
+// =====================================================================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const dpr = Math.min(window.devicePixelRatio || 1, 2); // sharper on retina screens
+let screenW = 0, screenH = 0;
+
+function resize() {
+  screenW = window.innerWidth;
+  screenH = window.innerHeight;
+  canvas.width = screenW * dpr;
+  canvas.height = screenH * dpr;
+  canvas.style.width = screenW + 'px';
+  canvas.style.height = screenH + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// =====================================================================
+// STEP 3: SMALL HELPER FUNCTIONS
+// =====================================================================
+function rand(min, max) { return Math.random() * (max - min) + min; }
+function pick(list) { return list[Math.floor(Math.random() * list.length)]; }
+
+// Squared distance. We skip the slow square root when we only need
+// to COMPARE distances: (a < b) is the same as (a*a < b*b).
+function dist2(ax, ay, bx, by) { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; }
+
+// The shortest way to turn from one angle to another (result between -PI and PI).
+function angleDiff(target, current) {
+  let d = target - current;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+// A random point inside the circular world. sqrt() spreads points evenly.
+function randomPointInWorld(margin) {
+  const r = (CONFIG.WORLD_RADIUS - margin) * Math.sqrt(Math.random());
+  const a = Math.random() * Math.PI * 2;
+  return { x: Math.cos(a) * r, y: Math.sin(a) * r };
+}
+
+// Make a colour darker, for the stripes on a snake.
+function darken(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return `rgb(${Math.floor(r * f)},${Math.floor(g * f)},${Math.floor(b * f)})`;
+}
+
+// =====================================================================
+// STEP 4: FOOD
+// Each piece of food is a plain object: position, size, colour, value.
+// =====================================================================
+let foods = [];
+
+function makeFood(x, y, value) {
+  if (x === undefined) { const p = randomPointInWorld(20); x = p.x; y = p.y; }
+  if (value === undefined) value = rand(0.4, 1.2);
+  return { x, y, value, r: 3 + value * 2.5, color: pick(SNAKE_COLORS), wobble: Math.random() * 6.28 };
+}
+
+function fillFood() {
+  while (foods.length < CONFIG.FOOD_COUNT) foods.push(makeFood());
+}
+
+// =====================================================================
+// STEP 5: THE SNAKE
+// A snake is a list of points ("segments"). segments[0] is the head.
+// The head moves forward; every other segment follows the one in front.
+// The player and the bots use this SAME class. Only the "brain" differs.
+// =====================================================================
+class Snake {
+  constructor(name, color, isBot) {
+    const p = randomPointInWorld(400);
+    this.name = name;
+    this.color = color;
+    this.stripe = darken(color, 0.72);
+    this.isBot = isBot;
+    this.angle = Math.random() * Math.PI * 2; // direction it's facing
+    this.targetAngle = this.angle;            // direction it WANTS to face
+    this.length = CONFIG.START_LENGTH;        // can be fractional (grows slowly)
+    this.boosting = false;                    // wants to boost
+    this.isBoostingNow = false;               // actually boosting this frame
+    this.alive = true;
+    this.boostDropTimer = 0;
+    this.thinkTimer = 0;                      // bots only: time until next decision
+    this.aggression = Math.random();          // bots only: how much it likes to hunt
+
+    this.segments = [];
+    for (let i = 0; i < this.length; i++) {
+      this.segments.push({
+        x: p.x - Math.cos(this.angle) * i * CONFIG.SEGMENT_SPACING,
+        y: p.y - Math.sin(this.angle) * i * CONFIG.SEGMENT_SPACING,
+      });
+    }
+  }
+
+  get head() { return this.segments[0]; }
+  get radius() { return 7 + Math.min(this.length, 300) * 0.035; } // fatter as it grows
+  get score() { return Math.floor(this.length); }
+
+  update(dt) {
+    // 5a. Turn smoothly toward targetAngle (never faster than TURN_SPEED)
+    const turn = angleDiff(this.targetAngle, this.angle);
+    const maxTurn = CONFIG.TURN_SPEED * dt;
+    this.angle += Math.max(-maxTurn, Math.min(maxTurn, turn));
+
+    // 5b. Boosting: faster, but you shrink and leave food behind
+    let speed = CONFIG.BASE_SPEED;
+    this.isBoostingNow = this.boosting && this.length > CONFIG.MIN_BOOST_LENGTH;
+    if (this.isBoostingNow) {
+      speed = CONFIG.BOOST_SPEED;
+      this.length -= CONFIG.BOOST_COST * dt;
+      this.boostDropTimer += dt;
+      if (this.boostDropTimer > 6) {
+        this.boostDropTimer = 0;
+        const tail = this.segments[this.segments.length - 1];
+        foods.push(makeFood(tail.x, tail.y, 0.3));
+      }
+    }
+
+    // 5c. Move the head forward (basic trigonometry: cos = x, sin = y)
+    const head = this.head;
+    head.x += Math.cos(this.angle) * speed * dt;
+    head.y += Math.sin(this.angle) * speed * dt;
+
+    // 5d. "Follow the leader": each segment is pulled toward the one in front
+    //     until it's exactly SEGMENT_SPACING away.
+    const sp = CONFIG.SEGMENT_SPACING;
+    for (let i = 1; i < this.segments.length; i++) {
+      const prev = this.segments[i - 1], seg = this.segments[i];
+      const dx = seg.x - prev.x, dy = seg.y - prev.y;
+      const d = Math.hypot(dx, dy);
+      if (d > sp) {
+        seg.x = prev.x + (dx / d) * sp;
+        seg.y = prev.y + (dy / d) * sp;
+      }
+    }
+
+    // 5e. Grow or shrink: match the number of segments to this.length
+    const wanted = Math.max(2, Math.floor(this.length));
+    while (this.segments.length < wanted) {
+      const t = this.segments[this.segments.length - 1];
+      this.segments.push({ x: t.x, y: t.y });
+    }
+    while (this.segments.length > wanted) this.segments.pop();
+  }
+
+  draw(view) {
+    const r = this.radius;
+    // Draw from tail to head so the head ends up on top.
+    for (let i = this.segments.length - 1; i >= 0; i--) {
+      const s = this.segments[i];
+      if (!inView(view, s.x, s.y, r + 10)) continue; // skip what's off screen
+      if (this.isBoostingNow && i % 2 === 0) {
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = this.color;
+        ctx.beginPath(); ctx.arc(s.x, s.y, r + 6, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillStyle = Math.floor(i / 3) % 2 === 0 ? this.color : this.stripe;
+      ctx.beginPath(); ctx.arc(s.x, s.y, r, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Eyes: two white circles beside the head, pupils looking forward
+    const h = this.head;
+    const fx = Math.cos(this.angle), fy = Math.sin(this.angle); // forward
+    const sx = -fy, sy = fx;                                     // sideways
+    for (const side of [-1, 1]) {
+      const ex = h.x + fx * r * 0.35 + sx * side * r * 0.5;
+      const ey = h.y + fy * r * 0.35 + sy * side * r * 0.5;
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(ex, ey, r * 0.38, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#0b1020';
+      ctx.beginPath(); ctx.arc(ex + fx * r * 0.15, ey + fy * r * 0.15, r * 0.2, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Name tag
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = '600 14px "Baloo 2", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(this.name, h.x, h.y - r - 10);
+  }
+}
+
+// =====================================================================
+// STEP 6: THE BOT BRAIN
+// Bots don't get new rules. They just set targetAngle and boosting,
+// exactly like the mouse does for the player. Priorities, in order:
+//   1. Don't hit the wall   2. Don't hit other snakes
+//   3. Hunt smaller snakes  4. Go for food   5. Wander
+// =====================================================================
+function thinkBot(bot, dt) {
+  bot.thinkTimer -= dt;
+  if (bot.thinkTimer > 0) return;   // only think every few frames (cheaper, more natural)
+  bot.thinkTimer = rand(5, 10);
+  bot.boosting = false;
+
+  const h = bot.head;
+  const look = 120 + bot.radius * 4;                 // how far ahead it looks
+  const aheadX = h.x + Math.cos(bot.angle) * look;
+  const aheadY = h.y + Math.sin(bot.angle) * look;
+  const midX = (h.x + aheadX) / 2, midY = (h.y + aheadY) / 2;
+
+  // 1. Wall ahead? Turn back toward the centre (0, 0).
+  if (Math.hypot(aheadX, aheadY) > CONFIG.WORLD_RADIUS - 40) {
+    bot.targetAngle = Math.atan2(-h.y, -h.x) + rand(-0.5, 0.5);
+    return;
+  }
+
+  // 2. Another snake's body ahead? Turn away from it.
+  const dangerR = 30 + bot.radius * 2;
+  for (const other of snakes) {
+    if (other === bot || !other.alive) continue;
+    for (let i = 0; i < other.segments.length; i += 2) {
+      const s = other.segments[i];
+      if (dist2(aheadX, aheadY, s.x, s.y) < dangerR * dangerR ||
+          dist2(midX, midY, s.x, s.y) < dangerR * dangerR) {
+        // The "cross product" tells us if the danger is on our left or right.
+        const cross = Math.cos(bot.angle) * (s.y - h.y) - Math.sin(bot.angle) * (s.x - h.x);
+        bot.targetAngle = bot.angle + (cross > 0 ? -1 : 1) * Math.PI * 0.6;
+        bot.thinkTimer = 4; // check again soon
+        return;
+      }
+    }
+  }
+
+  // 3. Aggressive bots try to cut in front of smaller snakes nearby.
+  if (bot.aggression > 0.6) {
+    for (const other of snakes) {
+      if (other === bot || !other.alive) continue;
+      if (other.length < bot.length * 0.8 &&
+          dist2(h.x, h.y, other.head.x, other.head.y) < 350 * 350) {
+        const tx = other.head.x + Math.cos(other.angle) * 80;
+        const ty = other.head.y + Math.sin(other.angle) * 80;
+        bot.targetAngle = Math.atan2(ty - h.y, tx - h.x);
+        bot.boosting = bot.length > 30;
+        return;
+      }
+    }
+  }
+
+  // 4. Find the best food: big, close, and roughly in front of us.
+  let best = null, bestScore = 0;
+  for (const f of foods) {
+    const d2 = dist2(h.x, h.y, f.x, f.y);
+    if (d2 > 450 * 450) continue;
+    const d = Math.sqrt(d2);
+    const facing = 1.5 + Math.cos(angleDiff(Math.atan2(f.y - h.y, f.x - h.x), bot.angle));
+    const score = (f.value * facing) / (d + 20);
+    if (score > bestScore) { bestScore = score; best = f; }
+  }
+  if (best) {
+    bot.targetAngle = Math.atan2(best.y - h.y, best.x - h.x);
+    bot.boosting = best.value > 1.4 && bot.length > 40 && Math.random() < 0.3;
+    return;
+  }
+
+  // 5. Nothing interesting: wander.
+  bot.targetAngle += rand(-0.6, 0.6);
+}
+
+// =====================================================================
+// STEP 7: GAME STATE
+// =====================================================================
+let snakes = [];
+let player = null;
+let gameState = 'menu';            // 'menu' | 'playing' | 'dead'
+let botRespawnTimers = [];
+const camera = { x: 0, y: 0, zoom: 1 };
+let time = 0;
+
+function spawnBot() {
+  snakes.push(new Snake(pick(BOT_NAMES), pick(SNAKE_COLORS), true));
+}
+
+function killSnake(snake) {
+  snake.alive = false;
+  // A dead snake turns into a trail of big food. That's the reward for killing it.
+  for (let i = 0; i < snake.segments.length; i += 2) {
+    if (foods.length >= CONFIG.MAX_FOOD) break;
+    const s = snake.segments[i];
+    foods.push(makeFood(s.x + rand(-6, 6), s.y + rand(-6, 6), rand(0.8, 1.8)));
+  }
+  if (snake.isBot) botRespawnTimers.push(CONFIG.BOT_RESPAWN_DELAY);
+  else gameOver();
+}
+
+// =====================================================================
+// STEP 8: EATING AND COLLISIONS
+// Everything here is "is circle A touching circle B?":
+//   distance between centres  <  radiusA + radiusB
+// =====================================================================
+function eatFood() {
+  for (const s of snakes) {
+    if (!s.alive) continue;
+    const h = s.head;
+    const reach = s.radius + 12; // a little "magnet" so eating feels generous
+    for (let i = foods.length - 1; i >= 0; i--) {
+      const f = foods[i];
+      if (dist2(h.x, h.y, f.x, f.y) < (reach + f.r) ** 2) {
+        s.length += f.value;
+        foods[i] = foods[foods.length - 1]; // fast remove: swap with last, then pop
+        foods.pop();
+      }
+    }
+  }
+  fillFood();
+}
+
+function checkCollisions() {
+  const R2 = CONFIG.WORLD_RADIUS * CONFIG.WORLD_RADIUS;
+  for (const a of snakes) {
+    if (!a.alive) continue;
+    const h = a.head;
+
+    // Hit the wall?
+    if (h.x * h.x + h.y * h.y > R2) { killSnake(a); continue; }
+
+    // Did my HEAD touch someone else's BODY?
+    let hit = false;
+    for (const b of snakes) {
+      if (b === a || !b.alive) continue;
+      // Quick skip: if b's head is farther away than b's whole body, b can't be touching us.
+      const reach = b.segments.length * CONFIG.SEGMENT_SPACING + 60;
+      if (dist2(h.x, h.y, b.head.x, b.head.y) > reach * reach) continue;
+      const hitDist = a.radius * 0.6 + b.radius;
+      for (const s of b.segments) {
+        if (dist2(h.x, h.y, s.x, s.y) < hitDist * hitDist) { hit = true; break; }
+      }
+      if (hit) break;
+    }
+    if (hit) killSnake(a);
+  }
+}
+
+// =====================================================================
+// STEP 9: PLAYER INPUT
+// The mouse doesn't move the snake directly. It sets targetAngle:
+// "the direction from my head to the mouse".
+// =====================================================================
+const input = { x: 0, y: 0, boost: false };
+
+canvas.addEventListener('mousemove', e => { input.x = e.clientX; input.y = e.clientY; });
+canvas.addEventListener('mousedown', () => { input.boost = true; });
+window.addEventListener('mouseup', () => { input.boost = false; });
+window.addEventListener('keydown', e => { if (e.code === 'Space') { input.boost = true; e.preventDefault(); } });
+window.addEventListener('keyup', e => { if (e.code === 'Space') input.boost = false; });
+
+function onTouch(e) {
+  e.preventDefault();
+  if (e.touches.length > 0) { input.x = e.touches[0].clientX; input.y = e.touches[0].clientY; }
+  input.boost = e.touches.length >= 2;
+}
+canvas.addEventListener('touchstart', onTouch, { passive: false });
+canvas.addEventListener('touchmove', onTouch, { passive: false });
+canvas.addEventListener('touchend', onTouch, { passive: false });
+
+// Convert between world coordinates and screen pixels.
+function worldToScreen(x, y) {
+  return { x: (x - camera.x) * camera.zoom + screenW / 2, y: (y - camera.y) * camera.zoom + screenH / 2 };
+}
+
+function updatePlayerInput() {
+  if (!player || !player.alive) return;
+  const hs = worldToScreen(player.head.x, player.head.y);
+  player.targetAngle = Math.atan2(input.y - hs.y, input.x - hs.x);
+  player.boosting = input.boost;
+}
+
+// =====================================================================
+// STEP 10: CAMERA
+// Follows the player and zooms out as you grow, so you can see more.
+// =====================================================================
+function updateCamera(dt) {
+  let focus = null;
+  if (player && player.alive) focus = player;
+  else if (gameState === 'menu' && snakes.length) focus = snakes.reduce((a, b) => (b.length > a.length ? b : a));
+
+  const smallScreen = Math.min(1, Math.max(0.6, Math.min(screenW, screenH) / 700));
+  let targetZoom = 1;
+  if (focus) {
+    const ease = Math.min(1, 0.12 * dt);
+    camera.x += (focus.head.x - camera.x) * ease;
+    camera.y += (focus.head.y - camera.y) * ease;
+    targetZoom = Math.max(0.55, Math.min(1.05, 1.08 - focus.length * 0.0012));
+  }
+  targetZoom *= smallScreen;
+  camera.zoom += (targetZoom - camera.zoom) * Math.min(1, 0.05 * dt);
+}
+
+// =====================================================================
+// STEP 11: DRAWING
+// We move the "pen" so that world coordinates line up with the camera,
+// then draw everything in world coordinates.
+// =====================================================================
+function getView() {
+  const halfW = screenW / 2 / camera.zoom, halfH = screenH / 2 / camera.zoom;
+  return { left: camera.x - halfW, right: camera.x + halfW, top: camera.y - halfH, bottom: camera.y + halfH };
+}
+function inView(v, x, y, pad) {
+  return x > v.left - pad && x < v.right + pad && y > v.top - pad && y < v.bottom + pad;
+}
+
+function drawArena(view) {
+  const R = CONFIG.WORLD_RADIUS;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2);
+  ctx.fillStyle = '#0f172a'; ctx.fill();
+  ctx.clip(); // everything below is only drawn inside the circle
+
+  // Hexagon-ish dot grid on the floor
+  const step = 50;
+  ctx.fillStyle = '#1e2a47';
+  const x0 = Math.floor(view.left / step) * step, y0 = Math.floor(view.top / step) * step;
+  for (let x = x0; x < view.right + step; x += step) {
+    for (let y = y0; y < view.bottom + step; y += step) {
+      const ox = (Math.round(y / step) % 2) * (step / 2);
+      ctx.fillRect(x + ox - 2, y - 2, 4, 4);
+    }
+  }
+  ctx.restore();
+
+  // Glowing red wall
+  ctx.lineWidth = 14; ctx.strokeStyle = 'rgba(239,68,68,0.25)';
+  ctx.beginPath(); ctx.arc(0, 0, R + 4, 0, Math.PI * 2); ctx.stroke();
+  ctx.lineWidth = 4; ctx.strokeStyle = '#ef4444';
+  ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); ctx.stroke();
+}
+
+function drawFood(view) {
+  for (const f of foods) {
+    if (!inView(view, f.x, f.y, 20)) continue;
+    const r = f.r * (1 + 0.15 * Math.sin(time * 0.08 + f.wobble)); // gentle pulse
+    ctx.fillStyle = f.color;
+    ctx.globalAlpha = 0.22;
+    ctx.beginPath(); ctx.arc(f.x, f.y, r * 2.2, 0, Math.PI * 2); ctx.fill(); // glow
+    ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.arc(f.x, f.y, r, 0, Math.PI * 2); ctx.fill();      // core
+  }
+}
+
+function drawHUD() {
+  // Leaderboard (top-right)
+  const ranked = [...snakes].sort((a, b) => b.length - a.length);
+  const top = ranked.slice(0, 10);
+  const w = 190, x = screenW - w - 14, y = 14;
+  ctx.fillStyle = 'rgba(8,12,24,0.6)';
+  ctx.fillRect(x, y, w, 34 + top.length * 20);
+  ctx.textAlign = 'left';
+  ctx.font = '800 16px "Baloo 2", sans-serif';
+  ctx.fillStyle = '#4ade80';
+  ctx.fillText('Leaderboard', x + 12, y + 24);
+  ctx.font = '500 14px "Baloo 2", sans-serif';
+  top.forEach((s, i) => {
+    ctx.fillStyle = s === player ? '#facc15' : 'rgba(255,255,255,0.85)';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${i + 1}. ${s.name}`, x + 12, y + 46 + i * 20);
+    ctx.textAlign = 'right';
+    ctx.fillText(s.score, x + w - 12, y + 46 + i * 20);
+  });
+
+  // Your length and rank (bottom-left)
+  if (player && player.alive) {
+    const rank = ranked.indexOf(player) + 1;
+    ctx.textAlign = 'left';
+    ctx.font = '800 22px "Baloo 2", sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`Length: ${player.score}`, 16, screenH - 40);
+    ctx.font = '500 15px "Baloo 2", sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText(`Rank ${rank} of ${snakes.length}`, 16, screenH - 18);
+  }
+
+  // Minimap (bottom-right)
+  const mr = 64, mx = screenW - mr - 16, my = screenH - mr - 16;
+  const scale = mr / CONFIG.WORLD_RADIUS;
+  ctx.fillStyle = 'rgba(8,12,24,0.6)';
+  ctx.beginPath(); ctx.arc(mx, my, mr, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(239,68,68,0.7)'; ctx.lineWidth = 2; ctx.stroke();
+  for (const s of snakes) {
+    const isMe = s === player;
+    ctx.fillStyle = isMe ? '#fff' : s.color;
+    ctx.globalAlpha = isMe ? 1 : 0.7;
+    const size = isMe ? 4 : 2 + Math.min(3, s.length / 80);
+    ctx.beginPath(); ctx.arc(mx + s.head.x * scale, my + s.head.y * scale, size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function render() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);       // reset the pen, account for retina
+  ctx.fillStyle = '#070b16';
+  ctx.fillRect(0, 0, screenW, screenH);
+
+  ctx.save();
+  ctx.translate(screenW / 2, screenH / 2);       // 1. put (0,0) in the middle of the screen
+  ctx.scale(camera.zoom, camera.zoom);           // 2. zoom
+  ctx.translate(-camera.x, -camera.y);           // 3. shift so the camera point is centred
+  const view = getView();
+  drawArena(view);
+  drawFood(view);
+  for (const s of snakes) if (s !== player) s.draw(view);
+  if (player && player.alive) player.draw(view); // player on top
+  ctx.restore();
+
+  drawHUD();
+}
+
+// =====================================================================
+// STEP 12: MENUS (start / game over)
+// =====================================================================
+const menuEl = document.getElementById('menu');
+const overEl = document.getElementById('gameOver');
+const nameInput = document.getElementById('nameInput');
+const finalScoreEl = document.getElementById('finalScore');
+
+function startGame() {
+  const name = nameInput.value.trim() || 'You';
+  player = new Snake(name, '#4ade80', false);
+  snakes.push(player);
+  camera.x = player.head.x; camera.y = player.head.y;
+  // Start the "mouse" pointing the way the snake already faces
+  input.x = screenW / 2 + Math.cos(player.angle) * 100;
+  input.y = screenH / 2 + Math.sin(player.angle) * 100;
+  input.boost = false;
+  gameState = 'playing';
+  menuEl.classList.add('hidden');
+  overEl.classList.add('hidden');
+}
+
+function gameOver() {
+  gameState = 'dead';
+  const best = Math.max(player.score, Number(localGet('bestScore') || 0));
+  localSet('bestScore', best);
+  finalScoreEl.textContent = `Your length: ${player.score}  ·  Best: ${best}`;
+  setTimeout(() => overEl.classList.remove('hidden'), 900);
+}
+
+// localStorage can be blocked in some browsers, so we wrap it safely.
+function localGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function localSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+document.getElementById('playBtn').addEventListener('click', startGame);
+document.getElementById('againBtn').addEventListener('click', startGame);
+nameInput.addEventListener('keydown', e => { if (e.key === 'Enter') startGame(); });
+nameInput.value = localGet('playerName') || '';
+nameInput.addEventListener('input', () => localSet('playerName', nameInput.value));
+
+// =====================================================================
+// STEP 13: THE GAME LOOP
+// Runs about 60 times a second: read input -> update world -> draw.
+// dt ("delta time") = how many 60fps-frames passed. On a 120Hz screen
+// dt is 0.5, so everything moves half as far per frame: same speed.
+// =====================================================================
+let lastTime = performance.now();
+
+function loop(now) {
+  let dt = (now - lastTime) / (1000 / 60);
+  lastTime = now;
+  if (dt > 3) dt = 3; // don't teleport after switching tabs
+  time += dt;
+
+  updatePlayerInput();
+  for (const s of snakes) {
+    if (s.isBot) thinkBot(s, dt);
+    s.update(dt);
+  }
+  eatFood();
+  checkCollisions();
+  snakes = snakes.filter(s => s.alive);
+
+  // Replace dead bots after a short delay
+  botRespawnTimers = botRespawnTimers.map(t => t - dt);
+  while (botRespawnTimers.length && botRespawnTimers[0] <= 0) { botRespawnTimers.shift(); spawnBot(); }
+
+  updateCamera(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+// Start: fill the world, add bots, and run. Bots play behind the menu.
+fillFood();
+for (let i = 0; i < CONFIG.BOT_COUNT; i++) spawnBot();
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
